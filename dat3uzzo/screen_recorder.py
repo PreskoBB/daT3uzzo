@@ -516,8 +516,11 @@ def capture_args(source: str, path: Path) -> list[str]:
         index = source.removeprefix("avfoundation=")
         if not index.isdecimal():
             raise CaptureError("Source unavailable. Restore it or choose another source.")
+        # AVFoundation reports its screen stream at 1,000,000 fps. x264 would spread the VBV
+        # budget over that rate, pin QP at 51 and fade the picture to flat gray. fps=12 declares
+        # the real rate to the encoder.
         return ["-f", "avfoundation", "-capture_cursor", "1", "-framerate", "12",
-                "-i", f"{index}:none", "-vf", _SCALE_VF, *_encode_args(path)]
+                "-i", f"{index}:none", "-vf", f"fps=12,{_SCALE_VF}", *_encode_args(path)]
     if source.startswith("x11display="):
         spec = source.removeprefix("x11display=")
         match = re.fullmatch(r"(\d+)x(\d+)\+(\d+)\+(\d+)", spec)

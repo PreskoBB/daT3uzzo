@@ -4,6 +4,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -371,6 +372,8 @@ class CrossPlatformSourcesAndArgs(unittest.TestCase):
         args = recorder.capture_args("avfoundation=1", Path("/tmp/screen.ts"))
         self.assertEqual(args[:8], ["-f", "avfoundation", "-capture_cursor", "1", "-framerate", "12", "-i", "1:none"])
         self.assertIn("-vf", args)
+        # The encoder must see 12 fps, not AVFoundation's 1,000,000 (see EncoderRate below).
+        self.assertTrue(args[args.index("-vf") + 1].startswith("fps=12,"))
         self.assertIn("libx264", args)
         self.assertEqual(args[-2:], ["mpegts", str(Path("/tmp/screen.ts"))])
 
@@ -494,6 +497,51 @@ class CrossPlatformSourcesAndArgs(unittest.TestCase):
         self.assertEqual(args[0], "-filter_complex")
         self.assertTrue(args[1].startswith("gfxcapture=hmonitor=34:max_framerate=12:resize_mode=scale_aspect:display_border=1,"))
         self.assertEqual(args[-2:], ["mpegts", str(Path("C:/tmp/screen.ts"))])
+
+
+def _has_libx264() -> bool:
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        return False
+    try:
+        proc = subprocess.run([exe, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "libx264" in proc.stdout
+
+
+@unittest.skipUnless(_has_libx264(), "needs FFmpeg with libx264")
+class EncoderRate(unittest.TestCase):
+    """AVFoundation's screen input reports 1,000,000 fps while frames arrive at 12 per second.
+    This feeds the production encoder settings such a stream and checks the picture keeps its bits."""
+
+    def p_frame_qp(self, vf: str, encode: list[str]) -> float:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = subprocess.Popen(
+                ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=12",
+                 "-t", "20", "-f", "rawvideo", "-pix_fmt", "uyvy422", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                # The rate the stream claims, with the timestamps of real 12 fps capture.
+                encoder = subprocess.run(
+                    ["ffmpeg", "-nostdin", "-hide_banner", "-v", "info", "-f", "rawvideo", "-pix_fmt", "uyvy422",
+                     "-video_size", "1280x720", "-framerate", "1000000", "-i", "-",
+                     "-vf", "setpts=N/(12*TB)," + vf, *encode, str(Path(tmp) / "screen.ts")],
+                    stdin=source.stdout, capture_output=True, text=True, timeout=120)
+            finally:
+                source.stdout.close()
+                source.wait(timeout=30)
+        match = re.search(r"frame P:\s*\d+\s+Avg QP:\s*([\d.]+)", encoder.stderr)
+        self.assertIsNotNone(match, encoder.stderr[-2000:])
+        return float(match.group(1))
+
+    def test_the_display_encoder_sees_12_fps(self):
+        args = recorder.capture_args("avfoundation=1", Path("/tmp/screen.ts"))
+        at = args.index("-vf")
+        vf, encode = args[at + 1], args[at + 2:-1]
+        self.assertLess(self.p_frame_qp(vf, encode), 30)
+        # Without the declared rate, x264 starves: QP near its maximum of 51, then flat gray.
+        self.assertGreater(self.p_frame_qp(vf.removeprefix("fps=12,"), encode), 40)
 
 
 class CrossPlatformRuntimeAndPreviews(unittest.IsolatedAsyncioTestCase):
