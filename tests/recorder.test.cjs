@@ -59,6 +59,51 @@ test("no guidance for a removed clip, ordinary attachment, guest or automation",
   assert.equal(screenContext(new ArrayBuffer(16)), undefined);
 });
 
+test("display clips carry one local analysis guide even without a file chip or after an image", () => {
+  const name = "Screen-display-mic-system-0000000000000001.mp4";
+  const saved = { type: "file", name, id: "stored", mimeType: "video/mp4" };
+  const record = { ...file, name, attachmentId: saved.id };
+  for (const [prefix, context] of [
+    ["Look at both.", undefined],
+    ["![image.png](t3-context://v1/image/image_1)", { version: 1, records: [record] }],
+    ["Review.", { version: 1, records: [{ ...record, mimeType: "application/octet-stream" }] }],
+    ["Review.", { version: 1, records: [{ ...record, mimeType: "video/mp4; codecs=avc1" }] }]
+  ]) {
+    const sent = screenContext(frame({ text: prefix, context, attachments: [saved] }));
+    const out = JSON.parse(sent).payload;
+    const guidance = out.context.records.at(-1);
+    assert.equal(guidance.kind, "screen-recording");
+    assert.deepEqual(guidance.payload.clips, [{ file: name, source: "display", audio: ["Microphone", "System output"] }]);
+    assert.match(guidance.payload.guide, /ffprobe[\s\S]+FFmpeg[\s\S]+open[\s\S]+Cite/i);
+    assert.match(guidance.payload.guide, /Do not upload/);
+    assert.ok(out.text.includes("t3-context://v1/screen-recording/" + guidance.contextId));
+    assert.equal(screenContext(sent), undefined);
+  }
+  assert.equal(screenContext(frame({ text: "!ls", context: undefined, attachments: [saved] })), undefined);
+  assert.equal(screenContext(frame({ text: "Draft", context: undefined, attachments: [] })), undefined);
+  assert.equal(screenContext(frame({ attachments: [{ ...saved, name: "presentation.mp4" }] })), undefined);
+  const second = { ...saved, id: "stored-2", name: name.replace("1.mp4", "2.mp4") };
+  const multi = screenContext(frame({ context: undefined, text: "Check both.", attachments: [saved, second] }));
+  const { clips, guide } = JSON.parse(multi).payload.context.records[0].payload;
+  assert.deepEqual(clips.map(c => c.file), [saved.name, second.name]);
+  assert.match(guide, /Inspect each clip in order/);
+});
+
+test("the conversation is ordered by audio time, keeps overlaps and names each clip", () => {
+  const { recordingTimeline } = screenContext;
+  const timeline = recordingTimeline([
+    { source: "System audio", start: 271, end: 272, text: "After rotation" },
+    { source: "Microphone", start: 2, end: 3.2, text: "Wait" },
+    { source: "System audio", start: 1.25, end: 2.45, text: "Here\nand here" },
+    { source: "Microphone", start: 0, end: 1, text: "Ready?" }
+  ], [{ start: 0 }, { start: 270 }]);
+  assert.match(timeline, /00:00\.0-00:01\.0.*Microphone.*Ready\?/);
+  assert.match(timeline, /00:01\.3-00:02\.5.*System audio.*Here\n> and here/);
+  assert.match(timeline, /00:02\.0-00:03\.2.*Microphone.*Wait/);
+  assert.match(timeline, /04:31\.0-04:32\.0.*clip 2.*00:01\.0.*System audio.*After rotation/);
+  assert.match(timeline, /Ready\?[\s\S]+Here[\s\S]+Wait[\s\S]+After rotation/);
+});
+
 test("video without dictation has no microphone track in its guide", () => {
   const name = "Screen-display-0123456789abcdef.mp4";
   const sent = screenContext(frame({ context: { version: 1, records: [{ ...file, name }] },
@@ -124,10 +169,59 @@ test("adding a system transcript leaves microphone timing and word count unchang
   assert.deepEqual(combined, measure(false));
 });
 
+test("the same words in playback never get microphone measurements", () => {
+  for (const keepMic of [true, false]) {
+    class Socket {
+      url = "ws://localhost/ws";
+      send(data) { return screenContext(data) ?? data; }
+    }
+    const remember = vm.runInNewContext(voice + "\nvoiceDelivery()", {
+      window: { WebSocket: Socket }, URL, crypto: webcrypto, setTimeout() {}
+    });
+    remember("env:t", spoken, "Measured microphone", { wordCount: 3, paceWpm: 120 });
+    const body = (keepMic ? spoken + "\n\n" : "") + "Recording timeline (approximate MM:SS.s from start)\n" +
+      "> [00:01.0-00:03.0] Microphone | " + spoken + "\n> [00:02.0-00:04.0] System audio | " +
+      spoken + "\n> More words.\n\n" + text.slice(spoken.length);
+    const out = JSON.parse(new Socket().send(frame({ text: body }))).payload;
+    const cues = out.context.records.find(r => r.kind === "voice-cues")?.payload;
+    assert.ok(out.text.startsWith(body));
+    if (!keepMic) assert.equal(cues, undefined);
+    else {
+      assert.equal(cues.range.start, 0);
+      assert.equal(cues.range.end, spoken.length);
+      assert.equal(cues.estimates.wordCount, 3);
+      assert.equal(cues.estimates.paceWpm, 120);
+    }
+  }
+});
+
+test("delayed browser timers cannot send more than five minutes of system audio", async () => {
+  const { systemTranscript } = screenContext;
+  const sizes = [];
+  class Session {
+    constructor(key) { this.key = key; }
+    controller = { dependencies: {
+      getTranscriber: () => ({ prepare: async () => ({ transcribe: async uri => {
+        sizes.push((await (await fetch(uri)).blob()).size);
+        return "Part " + sizes.length;
+      } }) }), releaseRecording() {}
+    } };
+    dispose() {}
+  }
+  const session = new Session({ prepared: {}, grantId: "current" });
+  const limit = 300 * 16000;
+  const samples = new Int16Array(limit + 16000).fill(1000);
+  const text = await systemTranscript({ session, input: { ownerKey: "env:1" } },
+    [samples.buffer], new AbortController().signal, () => true);
+  assert.ok(sizes.length > 1 && sizes.every(n => n <= limit * 4));
+  assert.equal(sizes.reduce((a, b) => a + b), samples.byteLength * 2);
+  assert.equal(text, sizes.map((_, i) => "Part " + (i + 1)).join(" "));
+});
+
 test("system transcription uses the existing destination and leaves the mic session alone", async () => {
   const { systemTranscript } = screenContext;
   const key = { prepared: {}, grantId: "current" }, signal = new AbortController().signal;
-  const pcm = [Int16Array.of(-32768, 0).buffer, Int16Array.of(8192).buffer];
+  const pcm = [Int16Array.of(-32768, 0).buffer, new Int16Array(3200).fill(8192).buffer];
   const events = [];
   let fail = false, uri;
   class Session {
@@ -143,7 +237,9 @@ test("system transcription uses the existing destination and leaves the mic sess
         return { transcribe: async url => {
           events.push("transcribe");
           uri = url;
-          assert.deepEqual([...new Float32Array(await (await fetch(url)).arrayBuffer())], [-1, 0, 0.25]);
+          const audio = new Float32Array(await (await fetch(url)).arrayBuffer());
+          assert.deepEqual([...audio.slice(0, 3)], [-1, 0, 0.25]);
+          assert.equal(audio.length, 3202);
           if (fail) throw new Error("unavailable");
           return " Playback ";
         } };
